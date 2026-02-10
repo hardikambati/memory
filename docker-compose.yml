@@ -1,0 +1,115 @@
+version: '3.8'
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: memory_db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-memory_db}
+    ports:
+      - "${POSTGRES_PORT:-5443}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - memory_network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: memory_kafka
+    environment:
+      # KRaft mode configuration
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Log retention and cleanup
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+      # Storage configuration for KRaft
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Generate a cluster ID if not provided
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-}
+    command:
+      - bash
+      - -c
+      - |
+        # Format storage directory if it doesn't exist or is empty
+        if [ ! -f /var/lib/kafka/data/meta.properties ]; then
+          echo "Formatting Kafka storage for KRaft mode..."
+          # Generate cluster ID
+          CLUSTER_ID=${CLUSTER_ID:-$(kafka-storage random-uuid)}
+          echo "Using cluster ID: $CLUSTER_ID"
+          export CLUSTER_ID
+          # Format the storage
+          kafka-storage format -t "$CLUSTER_ID" -c /etc/kafka/kafka.properties --ignore-formatted
+        else
+          echo "Kafka storage already formatted, skipping format step"
+        fi
+        # Export CLUSTER_ID for the entrypoint script
+        if [ -f /var/lib/kafka/data/meta.properties ]; then
+          CLUSTER_ID=$(grep cluster.id /var/lib/kafka/data/meta.properties | cut -d'=' -f2)
+          export CLUSTER_ID
+        fi
+        # Start Kafka using the default entrypoint
+        exec /etc/confluent/docker/run
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - memory_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: memory_app
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-memory_db}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DEBUG: ${DEBUG:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${APP_PORT:-8001}:8001"
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - memory_network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  kafka_data:
+
+networks:
+  memory_network:
+    driver: bridge
